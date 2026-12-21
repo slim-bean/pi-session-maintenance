@@ -209,8 +209,7 @@ turns per opportunity and the existing approximate budget/deadline gates bound
 work; exhausted opportunities continue automatically. Failed ordinary extraction
 or oversized corpora can use an incremental tool-based review bound to the current
 source hash; installed-step attestations still pass runner ordering/verifiers.
-Content fingerprints and a daily health key re-admit validation even when saved
-conversation coverage is fresh, without replaying committed extraction sections.
+With a supporting full-ownership adapter, changed bundle content or a new UTC day schedules **one workspace health check**, not one re-review per saved conversation. A source re-review remains due if its conversation or review policy/model changed, or it has unfinished recovery. Older adapters keep their existing scheduling behavior.
 
 If the footer says **recovery stalled**, open `/maintenance status --details`. With the updated memory adapter it shows the private case path, model, attempt count and last recorded progress. After repeated attempts without progress, the worker can pause before spending more on an unchanged case. Choose a more capable review model, or adjust the recovery turn limit or model timeout if those limits are the constraint. A checkpoint capacity blocker instead lists the largest included bundle files; moving confirmed scratch out of the bundle is safer than deleting case evidence.
 
@@ -263,8 +262,9 @@ scheduler is implemented; configure concurrency on your server.
 ## Controls and visibility
 
 ```text
-/maintenance status             # current work, backlog, and what needs attention
-/maintenance status --details   # ownership, stages, checkpoints, errors, cost
+/maintenance status                   # current work, recorded coverage, and attention
+/maintenance status --details         # ownership, stages, checkpoints, errors, cost
+/maintenance status --sessions [page] # browse observed sessions; page fits the modal (8 in text mode)
 /maintenance settings           # interactive workspace editor; Save & apply or Cancel
 /maintenance settings show      # readable configuration overview without dialogs
 /maintenance run                # start immediately or report the blocker; clear backoff
@@ -283,10 +283,25 @@ scheduler is implemented; configure concurrency on your server.
 
 Tab completion includes action descriptions. Every action reports what it changed;
 suspend/backfill can prompt for a missing argument when a UI is available. Status
-summarizes current work and the backlog; its Inspect section links to the full report.
-`/maintenance status --details` shows ownership, idle timing, enabled/absent stages, approximate spend, named
-sessions' saved coverage and retry blockers—not a raw JSON dump. Coverage is bounded
-to eight sessions; the host API remains structured and complete. Footer status
+opens a read-only inspector in the TUI. Use **1** Summary, **2** Details, or **3** Sessions. In Sessions, the Knowledge (knowledge review) and Summary (search summary) columns show coverage. A separate Work column shows running or outstanding work when space allows. Press `a` to filter to recorded issues or pending work (for example, a parked re-review). Use ↑/↓ or `j`/`k` to select a conversation; on a wide terminal its saved path, coverage, review model and outstanding work appear alongside the list. Tab switches panes; Enter focuses the details. Narrow terminals show the focused pane. `f` refreshes the snapshot and `q` closes the inspector. Browsing neither switches your Pi session nor pauses maintenance.
+
+The flags open their corresponding view directly. In RPC or non-TUI mode the command still returns text, including the paginated sessions list.
+`/maintenance status --details` shows ownership, idle timing, enabled/absent stages, approximate spend,
+eight recent sessions and retry blockers. Use `/maintenance status --sessions [page]` (default page 1)
+for every observed session in this workspace's ledger, newest native filename date first. The list
+shows each saved path, last observation time, recorded coverage and whether its selected model is
+configured, pinned, or still automatic. It is not a scan of every Pi transcript. No transcript,
+corpus, index or adapter status checks run for this view; the host API remains structured and complete.
+
+Coverage counts are ledger observations, not a live guarantee. A successful receipt matching the last
+observed source and expected review key is current at that check; a known source/key mismatch is stale.
+An unresolved failed attempt can require re-review even when an old successful receipt still matches
+saved content. No receipt means never completed (empty sessions are separate). Matching source alone,
+such as for summaries without a recorded expected key, leaves freshness unknown. Running, deferred,
+parked, blocked and failed are work states, not coverage; a session can appear in multiple work counts
+when different stages have different states. Pending pushes are reported separately.
+
+Footer status
 describes running/waiting/suspended work. Active stages animate a spinner and show
 elapsed time plus `→ /maintenance watch`. This means active, not proven healthy. The settings menu holds local/peer
 maintenance while open and does not call a model or resolve credentials. There is
@@ -497,6 +512,18 @@ snapshot/hash, source-freshness guard, cancellation signal, progress and usage
 callbacks. Package implementations own their formats/validation and return
 structured policy-keyed outcomes. These are documented trusted in-process
 contracts, **not authentication boundaries or model-callable control tools**.
+
+Memory requests advertise `workspaceHealthProtocol: 1`. A compatible memory
+adapter can return `healthKey` and the canonical `bundle` in status. Once upgrades
+are ready, knowledge maintenance schedules `health` for a missing or changed
+workspace key. A complete outcome returns the **resulting** key; checkpoints,
+failures and cancellations never advance coverage. Health and its optional push
+are source-free, use workspace executor/foreground gates, and are stored by
+workspace and bundle. A source-bound repair advertised as `reviewPending: true`
+remains eligible (with ordinary retry gates) even when its review receipt matches.
+The read-only `knownHealthBundle` hint lets later source status checks skip
+repeating bundle health inspection for that exact bundle this pass; it is never
+mutation evidence. Older adapters retain their source-based scheduling.
 
 ## Run transcripts and live inspection
 

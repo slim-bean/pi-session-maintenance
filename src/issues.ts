@@ -1,4 +1,4 @@
-import type { RecordState } from "./store.ts";
+import type { RecordState, WorkspaceHealthState } from "./store.ts";
 export type IssueKind = "deferred" | "blocked" | "error";
 export interface Issue {
   failures: number; retryAt: number; error: string;
@@ -72,16 +72,17 @@ export function recoveryCase(detail: unknown) {
     cause: typeof r.cause === "string" ? r.cause : undefined };
 }
 export interface IssueGroup { kind: IssueKind; code: string; resource: string; message: string; paths: Set<string>; stages: Set<string>; retryAt: number; detail?: unknown; attempts: number; lastAttemptAt?: number; legacyHistory: boolean; parked?: number }
-export function groupedIssues(records: RecordState[], enabled: (stage: string, r: RecordState) => boolean = () => true): IssueGroup[] {
+export function groupedIssues(records: RecordState[], enabled: (stage: string, r: RecordState) => boolean = () => true, workspaceHealth: WorkspaceHealthState[] = []): IssueGroup[] {
   const groups = new Map<string, IssueGroup>();
-  const add = (record: RecordState, issue: Issue, stage: string) => {
+  const add = (cwd: string, path: string | undefined, issue: Issue, stage: string, bundle?: string) => {
     const info = issue.kind ? { kind: issue.kind, code: issue.code ?? "operation-failed", resource: issue.resource, message: issue.message ?? issue.error, detail: issue.detail } : classify(new Error(issue.error));
-    const resource = info.resource ?? (info.code === "okf-binary" ? record.cwd : record.path);
+    const resource = info.resource ?? (info.code === "okf-binary" ? cwd : bundle ?? path ?? cwd);
     const key = JSON.stringify([info.kind, info.code, resource, recoveryCase(info.detail)?.path]);
     let group = groups.get(key);
     if (!group) { group = { kind: info.kind, code: info.code, resource, message: info.message, paths: new Set(), stages: new Set(), retryAt: issue.retryAt, detail: info.detail, attempts: issue.attempts ?? issue.failures, lastAttemptAt: issue.lastAttemptAt, legacyHistory: issue.attempts === undefined, parked: 0 }; groups.set(key, group); }
     if (issue.parked) group.parked = (group.parked ?? 0) + 1;
-    group.paths.add(record.path); group.stages.add(stage); group.retryAt = Math.min(group.retryAt, issue.retryAt);
+    if (path) group.paths.add(path);
+    group.stages.add(stage); group.retryAt = Math.min(group.retryAt, issue.retryAt);
     group.attempts = Math.max(group.attempts, issue.attempts ?? issue.failures);
     if ((issue.lastAttemptAt ?? 0) >= (group.lastAttemptAt ?? 0) && issue.lastAttemptAt !== undefined) {
       group.lastAttemptAt = issue.lastAttemptAt; group.detail = info.detail; group.message = info.message;
@@ -89,8 +90,12 @@ export function groupedIssues(records: RecordState[], enabled: (stage: string, r
     group.legacyHistory ||= issue.attempts === undefined;
   };
   for (const record of records) {
-    if (record.error) add(record, { failures: 0, retryAt: 0, error: record.error, kind: "blocked", code: "source-unavailable", resource: record.path }, "source");
-    for (const [stage, issue] of Object.entries(record.errors ?? {})) if (issue && enabled(stage, record)) add(record, issue, stage);
+    if (record.error) add(record.cwd, record.path, { failures: 0, retryAt: 0, error: record.error, kind: "blocked", code: "source-unavailable", resource: record.path }, "source");
+    for (const [stage, issue] of Object.entries(record.errors ?? {})) if (issue && enabled(stage, record)) add(record.cwd, record.path, issue, stage);
+  }
+  for (const health of workspaceHealth) {
+    if (health.issue) add(health.cwd, undefined, health.issue, "health", health.bundle);
+    if (health.pushIssue) add(health.cwd, undefined, health.pushIssue, "push", health.bundle);
   }
   return [...groups.values()];
 }

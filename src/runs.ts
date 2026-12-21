@@ -3,7 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { basename, join } from "node:path";
 
 export interface RunMeta {
-  source: string; sourceHash: string; cwd: string; stage: string; owner: string; pid: number; started: number;
+  source: string; sourceHash?: string; cwd: string; stage: string; owner: string; pid: number; started: number;
+  /** Workspace scope: source is the bundle path, not a conversation. */
+  bundle?: string;
 }
 export interface RunInfo extends RunMeta { id: string; file: string; ended?: number; status: string; progress?: string; lastEvent?: number; revision?: string }
 /** Optional, versioned adapter callback. No provider credentials/options are accepted. */
@@ -61,7 +63,7 @@ export function listRuns(stateDir: string, cwd?: string): RunInfo[] {
 export function readRunEntries(run: RunInfo): any[] { return entries(run.file); }
 export function runText(run: RunInfo, showRequests = false): string {
   const rows = entries(run.file);
-  const lines = [`${run.stage} · ${run.status} · ${run.id}\nSource: ${run.source}\nTranscript: ${run.file}\n`];
+  const lines = [`${run.stage} · ${run.status} · ${run.id}\n${run.bundle ? `Workspace bundle: ${run.bundle}` : `Source: ${run.source}`}\nTranscript: ${run.file}\n`];
   let streamed = false;
   let channel = "";
   for (const e of rows) {
@@ -93,7 +95,7 @@ export function runText(run: RunInfo, showRequests = false): string {
 /** Read-only native transcript projection, not an AgentSession/resume operation. */
 export function sessionText(run: RunInfo, showSystem = false, showThinking = false, raw = false): string {
   const rows = entries(run.file);
-  const parts = [`SESSION ${run.id} — ${run.stage} / ${run.status}\nTranscript: ${run.file}\nSource conversation: ${run.source}\n`];
+  const parts = [`SESSION ${run.id} — ${run.stage} / ${run.status}\nTranscript: ${run.file}\n${run.bundle ? `Workspace bundle: ${run.bundle}` : `Source conversation: ${run.source}`}\n`];
   let pending = "";
   const messageText = (content: any) => typeof content === "string" ? content : (Array.isArray(content) ? content : []).flatMap((b: any) => {
     if (b.type === "text") return [b.text];

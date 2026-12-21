@@ -3,12 +3,25 @@ import type { Snapshot } from "./source.ts";
 import type { ModelEvent } from "./runs.ts";
 export interface Capability { protocol: 1; channel: string }
 export interface Capabilities { memory?: Capability; summary?: Capability }
-export interface Outcome { key: string; complete?: boolean; available?: boolean; upgraded?: boolean; detail?: unknown; bundle?: string; orphanPolicy?: "advisory" | "strict" }
+export interface Outcome {
+  key: string; complete?: boolean; available?: boolean; upgraded?: boolean; detail?: unknown; bundle?: string;
+  orphanPolicy?: "advisory" | "strict"; ownershipProtocol?: 1; repairPolicy?: 1;
+  /** Workspace health fingerprint from status; completed health returns its resulting fingerprint as key. */
+  healthKey?: string;
+  /** Source-bound repair needs admission even if its review receipt matches. */
+  reviewPending?: boolean;
+}
 export interface TaskRequest {
-  protocol: 1; operation: "status" | "upgrade" | "review" | "push" | "run";
-  context: ExtensionContext; cwd: string; path: string; sourceHash: string; source: Snapshot;
+  protocol: 1; operation: "status" | "upgrade" | "review" | "health" | "push" | "run";
+  workspaceHealthProtocol?: 1;
+  /** Read-only status hint: workspace health was already inspected for this exact bundle this pass. */
+  knownHealthBundle?: string;
+  /** The expected canonical bundle for workspace work. */
+  bundle?: string;
+  context: ExtensionContext; cwd: string; path?: string; sourceHash?: string; source?: Snapshot;
   model?: string; modelTimeoutMs?: number; recoveryMaxTurns?: number; workDir: string; maxCost: number; signal: AbortSignal;
   memoryOwnership?: "limited" | "full"; memoryGitIdentity?: { name: string; email: string }; modelTranscripts?: boolean;
+  assertWorkspace?: () => void;
   assertSource(): void; onUsage(usage: any): void; onProgress(text: string): void;
   onModelEvent?: (event: ModelEvent) => void;
   onEvent?: (type: string, detail?: unknown) => void;
