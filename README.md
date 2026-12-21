@@ -28,6 +28,8 @@ Optional dependencies are separate packages, not bundled or auto-installed:
 - Updated **pi-session-search** (not pi-search): summary adapter and existing cache.
 - Native pi compaction needs no extra package.
 
+**Release 0.13.0** adds an interactive `/maintenance status` inspector with per-session coverage. With pi-okf-agent-memory 0.14.0 and full ownership, workspace health checks run independently of session reviews, even after the last session is deleted.
+
 **Release 0.12.0** makes `/maintenance status` a short progress report; `/maintenance status --details` keeps the full diagnostics. Browsing editor history with Up/Down no longer interrupts a running job.
 
 **Release 0.11.0** pairs with pi-okf-agent-memory 0.13.0. Status distinguishes resolved failures from active ones, retry leaves an in-flight run alone, and stalled recovery cases report their model, attempts and next steps.
