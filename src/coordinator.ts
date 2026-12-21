@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { join, resolve } from "node:path";
-import { existsSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { describeConfigSource, type Config, type ConfigSource } from "./config.ts";
 import { hash, projectEntries, snapshot, type Snapshot } from "./source.ts";
@@ -135,16 +135,21 @@ export class Coordinator {
         if (previous) this.ctx.ui.notify(`Maintenance owner PID ${previous.pid} stopped; this instance has taken over.`, "warning");
       }
       if (this.localHolds || !this.ctx.isIdle() || this.ctx.hasPendingMessages() || this.store.otherBusy(this.ctx.cwd) || (!this.idle() && !this.budgetDue())) return;
-      if (!existsSync(this.current) && !this.store.records(this.ctx.cwd).some(record => existsSync(record.path))) {
-        this.progress = "waiting for a saved conversation or queued backlog"; return;
-      }
       // Heartbeats/foreground admission still run every poll. Expensive adapter
       // status and full transcript scans need not repeat for unchanged sources.
       const inspectionFingerprint = hash([this.config, this.current, this.ctx.model?.provider, this.ctx.model?.id,
         await Promise.all(this.store.records(this.ctx.cwd).map(async record => {
           try { const s = await stat(record.path); return [record.path, s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs]; }
-          catch { return [record.path, "unavailable"]; }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT" && !this.closed && generation === this.generation)
+              this.retireMissingArchive(record);
+            return [record.path, "unavailable"];
+          }
         }))]);
+      if (this.closed || generation !== this.generation) return;
+      if (!existsSync(this.current) && !this.store.records(this.ctx.cwd).some(record => existsSync(record.path))) {
+        this.progress = "waiting for a saved conversation or queued backlog"; return;
+      }
       if (!this.force && this.now() < this.nextInspection && this.inspectedFingerprint === inspectionFingerprint) return;
       if (generation !== this.generation || this.closed || !this.idle() && !this.budgetDue()) return;
       // A newly opened foreground session may not exist on disk yet. Its
@@ -599,6 +604,23 @@ export class Coordinator {
   off() { if (this.ctx) { this.store.setControl(this.ctx.cwd, 0, true); this.activity(); this.render(); } }
   on() { this.config.enabled = true; this.resume(); }
   retry() { return this.runNow(); }
+  // Pi's /resume picker removes the JSONL without notifying extensions. Recheck
+  // under the session lease; a missing mount or dangling symlink isn't deletion.
+  private retireMissingArchive(record: RecordState) {
+    const key = "session:" + record.path;
+    if (record.path === this.current || this.store.owns(key) || !this.store.claim(key)) return;
+    try {
+      try {
+        if (!statSync(dirname(record.path)).isDirectory()) return;
+      } catch { return; }
+      try { lstatSync(record.path); return; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return; }
+      const fresh = this.store.get(record.path);
+      if (fresh && fresh.id === record.id && fresh.cwd === record.cwd)
+        this.store.put({ ...fresh, retired: true });
+    } finally { this.store.release(key); }
+  }
+
   enqueue(path: string) {
     const s = snapshot(path);
     if (!this.ctx || s.cwd !== this.ctx.cwd) throw new Error("Backfill is limited to the current session working directory");

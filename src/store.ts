@@ -10,6 +10,7 @@ import { processIdentity, type ProcessProbe } from "./process-identity.ts";
 export interface Receipt { key: string; hash: string; at: number; detail?: unknown }
 export interface RecordState {
   path: string; cwd: string; id: string; name?: string; entryCount?: number; hash: string; seen: number;
+  retired?: boolean;
   review?: Receipt; summary?: Receipt; compact?: Receipt;
   reviewModel?: string; summaryModel?: string;
   pushPending?: boolean;
@@ -70,14 +71,14 @@ export class Store {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const previous = this.get(s.path);
-      const record: RecordState = previous ? { ...previous, name: s.name, entryCount: s.entries.length, hash: s.hash, seen: this.now(), error: undefined,
+      const record: RecordState = previous?.id === s.id ? { ...previous, retired: undefined, name: s.name, entryCount: s.entries.length, hash: s.hash, seen: this.now(), error: undefined,
         ...(previous.hash !== s.hash ? { retryAt: 0, failures: 0, error: undefined, errors: {} } : {}) }
         : { path: s.path, cwd: s.cwd, id: s.id, name: s.name, entryCount: s.entries.length, hash: s.hash, seen: this.now(), retryAt: 0, failures: 0 };
       this.put(record); this.db.exec("COMMIT"); return record;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   records(cwd: string): RecordState[] {
-    return (this.db.prepare("SELECT data FROM sessions WHERE cwd=? ORDER BY path").all(cwd) as { data: string }[]).map((r) => normalizeRecord(JSON.parse(r.data)));
+    return (this.db.prepare("SELECT data FROM sessions WHERE cwd=? AND json_extract(data,'$.retired') IS NOT TRUE ORDER BY path").all(cwd) as { data: string }[]).map((r) => normalizeRecord(JSON.parse(r.data)));
   }
   /** Archive an obsolete blocker only after fresh status or successful work. Keep all
    * counters, messages and unknown legacy timestamps; never manufacture a receipt. */

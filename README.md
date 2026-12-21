@@ -354,7 +354,11 @@ No model calls or source-file parsing happen to render the footer.
   an executor claim; memory writes also use the OKF bundle's own lock.
 - Only previously observed sessions are automatically queued; installation does
   not launch a paid historical backfill. Explicit backfill is restricted to the
-  current working directory. Deleted/corrupt sources are reported, never rewritten.
+  current working directory. On the next enabled idle scan, archives deleted via
+  Pi’s `/resume` picker drop out of the queue, status and blocker counts. The
+  ledger keeps receipts and history; resume or backfill a restored file to
+  requeue it. Missing parent directories, unreadable or corrupt files and live
+  owners are not treated as deletions. Previously committed knowledge is unchanged.
 - An idle owner can maintain an open conversation or work on its workspace backlog.
   Closing every participating pi instance stops work; opening pi resumes scheduling.
 - Saved queued archives can run even when a newly opened foreground session has

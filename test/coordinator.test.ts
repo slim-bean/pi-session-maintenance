@@ -80,6 +80,45 @@ test("reused-PID ownership no longer blocks rotation, immediate admission or pee
   } finally { await f.close(); }
 });
 
+test("picker deletion retires even the last archive, preserving receipts for restore", async () => {
+  const f = await fixture({ upgraded: true });
+  try {
+    const archive = join(f.dir, "archive.jsonl"); f.save(archive); f.c.enqueue(archive);
+    unlinkSync(f.path); f.entries.length = 0;
+    f.advance(); await f.c.tick();
+    const receipt = f.store.get(archive)!.review;
+    assert.ok(receipt);
+    const original = readFileSync(archive);
+    unlinkSync(archive);
+    f.advance(); await f.c.tick();
+    assert.ok(!f.c.status().sessions.some(r => r.path === archive));
+    assert.deepEqual(f.store.get(archive)!.review, receipt);
+    assert.deepEqual(f.calls, ["review"]);
+    writeFileSync(archive, original); f.c.enqueue(archive);
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["review", "run"]);
+  } finally { await f.close(); }
+});
+
+test("missing directory, corrupt file and live peer are not picker deletions", async () => {
+  const f = await fixture({ memory: false, summary: false });
+  const peer = new Store(f.store.dir);
+  try {
+    const missing = join(f.dir, "gone", "session.jsonl");
+    const owned = join(f.dir, "owned.jsonl"), corrupt = join(f.dir, "corrupt.jsonl");
+    f.store.put({ ...f.store.get(f.path)!, path: missing });
+    for (const path of [owned, corrupt]) { f.save(path); f.c.enqueue(path); }
+    assert.ok(peer.claim("session:" + owned));
+    unlinkSync(owned); writeFileSync(corrupt, "broken");
+    f.advance(); await f.c.tick();
+    assert.equal(f.store.records(f.dir).length, 4);
+    peer.release("session:" + owned);
+    f.advance(); await f.c.tick();
+    assert.equal(f.store.records(f.dir).length, 3);
+    assert.ok(f.store.get(owned)?.retired);
+  } finally { peer.close(); await f.close(); }
+});
+
 test("an unsaved foreground session can maintain saved backlog without saving or compacting itself", async () => {
   for (const manual of [false, true]) {
     const f = await fixture({ upgraded: true });
