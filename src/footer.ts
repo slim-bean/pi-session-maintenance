@@ -12,7 +12,7 @@ export interface FooterState {
 export function formatFooter(s: FooterState): string {
   if (s.running) {
     if (s.running.stopping) return "🧹 stop… → /maintenance watch";
-    const stage = ({ upgrade: "upd", review: "review", summary: "sum", compact: "compact", push: "push" } as Record<string, string>)[s.running.stage] ?? "work";
+    const stage = ({ upgrade: "upd", health: "health", review: "review", summary: "sum", compact: "compact", push: "push" } as Record<string, string>)[s.running.stage] ?? "work";
     const count = /(?:knowledge|summary):\s*(\d{1,4}\/\d{1,4})\b/.exec(s.running.progress)?.[1];
     const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const elapsed = s.running.started === undefined ? "" : ` ${timeSpan(Math.max(0, s.now - s.running.started) / 1000)}`;

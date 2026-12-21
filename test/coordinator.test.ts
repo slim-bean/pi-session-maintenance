@@ -5,7 +5,7 @@ import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
 import { Coordinator } from "../src/coordinator.ts";
 import { parseConfig } from "../src/config.ts";
-import { Store } from "../src/store.ts";
+import { Store, reviewReceiptMatches } from "../src/store.ts";
 import { formatStatus } from "../src/format.ts";
 
 async function fixture(options: any = {}) {
@@ -17,6 +17,7 @@ async function fixture(options: any = {}) {
   const save = (target = path) => writeFileSync(target, [{ type: "session", id: target, cwd: dir }, ...entries].map((e) => JSON.stringify(e)).join("\n") + "\n");
   save();
   const calls: string[] = [];
+  const summaryCache = new Map<string, string>();
   const notifications: string[] = [];
   const footers: string[] = [];
   const ctx: any = { cwd: dir, isIdle: () => idle, hasPendingMessages: () => pending,
@@ -32,7 +33,9 @@ async function fixture(options: any = {}) {
       return;
     }
     if (r.operation === "status") {
-      r.result = Promise.resolve(channel === "memory" ? { available: true, upgraded, key: "memory:1", orphanPolicy: options.orphanPolicy, repairPolicy: options.repairPolicy, ownershipProtocol: options.ownershipProtocol } : { key: "summary:1", complete: false }); return;
+      r.result = Promise.resolve(channel === "memory" ? { available: true, upgraded, key: "memory:1", orphanPolicy: options.orphanPolicy,
+        repairPolicy: options.repairPolicy, ownershipProtocol: options.ownershipProtocol,
+        ...options.memoryStatus?.(r, dir) } : { key: "summary:1", complete: summaryCache.get(r.path) === r.sourceHash }); return;
     }
     calls.push(r.operation);
     assert.equal(r.memoryOwnership, options.config?.memoryOwnership ?? "limited");
@@ -43,7 +46,9 @@ async function fixture(options: any = {}) {
     r.assertSource();
     r.result = Promise.resolve().then(() => {
       if (options.fail === r.operation) throw Object.assign(new Error("synthetic failure"), options.issue ?? {});
+      if (r.operation === "health") return options.health(r, dir);
       if (r.operation === "upgrade") upgraded = true;
+      if (r.operation === "run") summaryCache.set(r.path, r.sourceHash);
       r.onUsage({ cost: { total: options.cost ?? 0.01 } });
       return { key: channel === "memory" ? "memory:1" : "summary:1", complete: true };
     });
@@ -56,6 +61,185 @@ async function fixture(options: any = {}) {
     set idle(v: boolean) { idle = v; }, set pending(v: boolean) { pending = v; }, set tokens(v: number) { tokens = v; },
     advance(ms = 2000) { clock += ms; }, async close() { await c.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
+
+test("workspace health persists the resulting key once for the bundle, not per source", async () => {
+  let healthKey = "before";
+  const f = await fixture({ upgraded: true, summary: false,
+    memoryStatus: (r: any, dir: string) => {
+      const bundle = join(dir, "memory");
+      assert.equal(r.workspaceHealthProtocol, 1);
+      if (r.source) { assert.equal(r.knownHealthBundle, bundle); return { bundle }; }
+      return { bundle, healthKey };
+    },
+    health: (r: any, dir: string) => {
+      assert.equal(r.workspaceHealthProtocol, 1); assert.equal(r.bundle, join(dir, "memory"));
+      assert.equal(r.source, undefined); assert.equal(r.sourceHash, undefined); assert.equal(r.path, undefined);
+      assert.equal(r.model, undefined); // the archived source's pin cannot become the workspace model
+      r.onUsage({ cost: { total: 0.02 } });
+      return { complete: true, key: healthKey = "after" };
+    }, config: { compaction: { enabled: false } } });
+  try {
+    const archive = join(f.dir, "archive.jsonl"); f.save(archive); f.c.enqueue(archive);
+    unlinkSync(f.path); f.entries.length = 0;
+    const archivedRecord = f.store.get(archive)!;
+    archivedRecord.reviewModel = "retired/archive-pin";
+    f.store.put(archivedRecord);
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["health"]);
+    assert.equal(f.store.get(archive)!.review, undefined);
+    assert.equal(f.store.get(f.path)!.review, undefined);
+    const [health] = f.c.status().workspaceHealth!;
+    assert.equal(health.receipt?.key, "after");
+    assert.equal(health.healthKey, "after");
+    assert.equal(health.active, undefined);
+    assert.equal(f.store.spent(), 0.02);
+    const reopened = new Store(f.c.config.stateDir);
+    try { assert.equal(reopened.getHealth(f.dir, health.bundle)?.receipt?.key, "after"); }
+    finally { reopened.close(); }
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["health", "review"]);
+    f.entries.push({ type: "message", id: "a", parentId: null, message: { role: "user", content: "open saved conversation" } });
+    f.save(); f.c.enqueue(f.path);
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["health", "review", "review"]);
+  } finally { await f.close(); }
+});
+
+test("source-free manual health and workspace push run with no conversation or backlog", async () => {
+  const f = await fixture({ upgraded: true, summary: false,
+    config: { push: true, reviewModel: "configured/workspace-model", compaction: { enabled: false } },
+    memoryStatus: (_r: any, dir: string) => ({ bundle: join(dir, "memory"), healthKey: "health:1" }),
+    health: (r: any) => { assert.equal(r.source, undefined); assert.equal(r.model, "configured/workspace-model");
+      return { complete: true, key: "health:1" }; },
+  });
+  try {
+    unlinkSync(f.path); f.entries.length = 0;
+    f.ctx.sessionManager.getSessionFile = () => undefined;
+    await f.c.attach(f.ctx);
+    assert.match(await f.c.runNow(), /Started health/);
+    while (f.c.status().running) await new Promise(resolve => setImmediate(resolve));
+    const emit = f.bus.emit.bind(f.bus);
+    f.bus.emit = (channel, r) => {
+      if (r.operation === "push") { assert.equal(r.source, undefined); assert.equal(r.bundle, join(f.dir, "memory")); }
+      return emit(channel, r);
+    };
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["health", "push"]);
+    assert.equal(f.store.get(f.path)?.review, undefined);
+    assert.equal(f.c.status().workspaceHealth![0].pushPending, false);
+  } finally { await f.close(); }
+});
+
+test("parked health and parked source review do not prevent the other from running", async () => {
+  for (const fail of ["health", "review"] as const) {
+    let healthKey: string | undefined = fail === "health" ? "first" : undefined;
+    const f = await fixture({ upgraded: true, fail, summary: false,
+      config: { maxRetries: 0, compaction: { enabled: false } },
+      memoryStatus: (_r: any, dir: string) => ({ bundle: join(dir, "memory"), healthKey }),
+      health: () => ({ complete: true, key: healthKey }),
+    });
+    try {
+      f.advance(); await f.c.tick();
+      assert.deepEqual(f.calls, [fail]);
+      healthKey ??= "second";
+      f.advance(3600_000); await f.c.tick();
+      assert.deepEqual(f.calls, [fail, fail === "health" ? "review" : "health"]);
+      f.advance(3600_000); await f.c.tick();
+      assert.equal(f.calls.length, 2);
+      if (fail === "health") assert.ok(f.c.status().workspaceHealth![0].issue?.parked);
+      else assert.ok(f.store.get(f.path)!.errors?.review?.parked);
+    } finally { await f.close(); }
+  }
+});
+
+test("incomplete workspace checkpoints retain backoff and alternate with source work", async () => {
+  const options = { upgraded: true, summary: false,
+    config: { maxRetries: 0, compaction: { enabled: false } },
+    memoryStatus: (_r: any, dir: string) => ({ bundle: join(dir, "memory"), healthKey: "health:1" }),
+    health: () => ({ complete: false, key: "health:1" }),
+  };
+  const f = await fixture(options);
+  try {
+    f.advance(); await f.c.tick();
+    const get = () => f.c.status().workspaceHealth![0];
+    assert.equal(get().receipt, undefined);
+    assert.equal(get().issue?.kind, "deferred");
+    assert.equal(get().issue?.failures, 0);
+    f.advance(65_000); await f.c.tick();
+    assert.deepEqual(f.calls, ["health", "review"]);
+    options.health = () => ({ complete: true, key: "health:1" });
+    f.advance(65_000); await f.c.tick();
+    assert.equal(get().receipt?.key, "health:1");
+    assert.equal(get().issue, undefined);
+    assert.equal(f.c.status().resolvedIssues[0].stage, "health");
+  } finally { await f.close(); }
+});
+
+test("workspace health respects the daily budget and keeps the executor leased until cancellation settles", async () => {
+  let request: any;
+  let resolveHealth!: (value: unknown) => void;
+  const release = new Promise(resolve => { resolveHealth = resolve; });
+  const f = await fixture({ upgraded: true, summary: false,
+    config: { dailyBudget: 0.02, compaction: { enabled: false } },
+    memoryStatus: (_r: any, dir: string) => ({ bundle: join(dir, "memory"), healthKey: "health:1" }),
+    health: (r: any) => { request = r; return release; },
+  });
+  try {
+    f.store.account(0.02);
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, []);
+    f.advance(86400_000);
+    const run = f.c.tick();
+    while (!request) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(request.maxCost, 0.02);
+    f.c.activity();
+    assert.equal(request.signal.aborted, true);
+    assert.ok(f.store.owns(`executor:${f.dir}`));
+    assert.equal(f.c.status().workspaceHealth![0].active?.stage, "health");
+    resolveHealth({ complete: true, key: "health:1" });
+    await run;
+    assert.equal(f.store.owns(`executor:${f.dir}`), false);
+    assert.equal(f.c.status().workspaceHealth![0].receipt, undefined);
+  } finally { resolveHealth({ complete: false }); await f.close(); }
+});
+
+test("source-based adapters still run even if they reject a source-free preflight", async () => {
+  const f = await fixture({ upgraded: true, summary: false,
+    config: { compaction: { enabled: false } },
+    memoryStatus: (r: any) => { if (!r.source) throw new Error("Source required"); return {}; },
+  });
+  try {
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, ["review"]);
+    assert.deepEqual(f.c.status().workspaceHealth, []);
+    assert.equal(f.store.get(f.path)!.errors?.upgrade, undefined);
+  } finally { await f.close(); }
+});
+
+test("legacy review equivalence is exact; pending source repairs still get admission", async () => {
+  let pending = false;
+  const f = await fixture({ upgraded: true, summary: false, config: { compaction: { enabled: false } },
+    memoryStatus: () => ({ reviewPending: pending }) });
+  try {
+    const record = f.store.get(f.path)!;
+    const oldKey = `memory:1:health-2026-11-30-${"a".repeat(64)}`;
+    record.review = { hash: record.hash, key: oldKey, at: f.c.now() };
+    f.store.put(record);
+    assert.equal(reviewReceiptMatches(record, record.hash, "memory:1"), true);
+    assert.equal(reviewReceiptMatches(record, "another-hash", "memory:1"), false);
+    assert.equal(reviewReceiptMatches({ ...record, errors: { review: { failures: 1, retryAt: 0, error: "pending" } } }, record.hash, "memory:1"), false);
+    assert.equal(reviewReceiptMatches({ ...record, review: { ...record.review, key: oldKey + "\n" } }, record.hash, "memory:1"), false);
+    f.advance(); await f.c.tick();
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.store.get(f.path)?.review?.key, oldKey);
+    assert.deepEqual(f.store.get(f.path)?.reviewCheck, { hash: record.hash, key: "memory:1" });
+    pending = true;
+    f.advance(65_000); await f.c.tick();
+    assert.deepEqual(f.calls, ["review"]);
+    f.advance(65_000); await f.c.tick();
+    assert.deepEqual(f.calls, ["review", "review"]); // pending overrides even an exact receipt
+  } finally { await f.close(); }
+});
 
 test("reused-PID ownership no longer blocks rotation, immediate admission or peer/executor gates", async () => {
   const f = await fixture({ upgraded: true, config: { compaction: { enabled: false } },
@@ -118,17 +302,20 @@ test("an unsaved session with no saved backlog reports no work without creating 
 
 test("unchanged idle sources avoid repeated adapter status, but source/config changes and expiry recheck", async () => {
   const f = await fixture({ upgraded: true, summary: false, config: { knowledge: false, compaction: { enabled: false } } });
-  let status = 0;
+  let status = 0; let workspaceStatus = 0;
   const emit = f.bus.emit.bind(f.bus);
-  f.bus.emit = (channel, request) => { if (request.operation === "status") status++; return emit(channel, request); };
+  f.bus.emit = (channel, request) => {
+    if (request.operation === "status") request.source ? status++ : workspaceStatus++;
+    return emit(channel, request);
+  };
   try {
-    f.advance(); await f.c.tick(); assert.equal(status, 1);
+    f.advance(); await f.c.tick(); assert.deepEqual([status, workspaceStatus], [1, 0]);
     for (let i = 0; i < 10; i++) { f.advance(); await f.c.tick(); }
-    assert.equal(status, 1);
+    assert.deepEqual([status, workspaceStatus], [1, 0]);
     f.entries.push({ type: "message", message: { role: "user", content: "changed source" } });
-    f.save(); await f.c.tick(); assert.equal(status, 2);
-    f.c.config.push = true; await f.c.tick(); assert.equal(status, 3);
-    f.advance(61000); await f.c.tick(); assert.equal(status, 4);
+    f.save(); await f.c.tick(); assert.deepEqual([status, workspaceStatus], [2, 0]);
+    f.c.config.push = true; await f.c.tick(); assert.deepEqual([status, workspaceStatus], [3, 1]);
+    f.advance(61000); await f.c.tick(); assert.deepEqual([status, workspaceStatus], [4, 2]);
   } finally { await f.close(); }
 });
 

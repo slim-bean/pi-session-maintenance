@@ -134,7 +134,7 @@ function responseRows(text: string): Row[] {
 export function runRows(run: RunInfo, options: { prompts?: boolean; thinking?: boolean; session?: boolean } = {}): Row[] {
   const entries = readRunEntries(run); const status = statusStyle(run.status); const modelCalls = calls(entries);
   const rows: Row[] = [{ heading: true, text: `${status.icon} ${name(run.stage)} — ${status.text}`, tone: status.tone },
-    { label: "Source", text: basename(run.source), tone: "muted" }];
+    run.bundle ? { label: "Workspace bundle", text: run.bundle, tone: "muted" } : { label: "Source", text: basename(run.source), tone: "muted" }];
   if (run.progress) rows.push({ label: "Progress", text: run.progress });
   if (modelCalls.length > 1) {
     const priced = modelCalls.filter(call => number(call.usage?.cost?.total));

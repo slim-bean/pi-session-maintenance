@@ -16,8 +16,10 @@ test("watch/status typing and monitor navigation do not cancel a live run; ordin
   const hooks = new Map<string, Function>(); const bus = new EventEmitter(); const notices: string[] = [];
   let command: any; let shortcut: any; let terminal: any; let editor = ""; let component: any; let activeSignal: AbortSignal;
   let finish!: () => void; const done = new Promise<void>(resolve => { finish = resolve; });
+  let adapterRequests = 0;
   bus.on("pi-session-maintenance:capabilities:v1", r => { r.capabilities.summary = { protocol: 1, channel: "summary" }; });
   bus.on("summary", r => {
+    adapterRequests++;
     if (r.operation === "status") { r.result = Promise.resolve({ key: "summary:1", complete: false }); return; }
     activeSignal = r.signal; r.onProgress("summary: 0/1 sections");
     r.result = done.then(() => ({ key: "summary:1", complete: true }));
@@ -25,12 +27,13 @@ test("watch/status typing and monitor navigation do not cancel a live run; ordin
   const pi: any = { on: (name: string, fn: Function) => hooks.set(name, fn), getAllTools: () => [],
     registerCommand(_name: string, value: any) { command = value; }, registerShortcut(_key: string, value: any) { shortcut = value; },
     events: { on: (name: string, fn: any) => bus.on(name, fn), emit: (name: string, r: any) => { bus.emit(name, r); } } };
+  let overlay = false;
   const ctx: any = { cwd: dir, mode: "tui", hasUI: true, isProjectTrusted: () => true, isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: { getSessionFile: () => path, getEntries: () => rawEntries },
     ui: { notify: (s: string) => notices.push(s), setStatus() {}, getEditorText: () => editor,
       onTerminalInput(fn: any) { terminal = fn; return () => { terminal = undefined; }; },
-      custom(factory: any) { return new Promise<void>(resolve => {
-        component = factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_c: string, text: string) => text }, {}, resolve);
+      custom(factory: any, options?: { overlay?: boolean }) { overlay = options?.overlay === true; return new Promise<void>(resolve => {
+        component = factory({ requestRender() {}, terminal: { rows: 24 } }, { fg: (_c: string, text: string) => text, bold: (text: string) => text }, {}, resolve);
       }); } } };
   const status = async () => { const r: any = { protocol: 1, operation: "status" }; bus.emit("pi-session-maintenance:control:v1", r); return r.result; };
   try {
@@ -50,8 +53,23 @@ test("watch/status typing and monitor navigation do not cancel a live run; ordin
     assert.equal((await status()).running.runId, before.running.runId);
     assert.equal(activeSignal!.aborted, false);
     assert.equal((await status()).control.cancel_seq, before.control.cancel_seq);
-    for (const char of "/maintenance status") { terminal(char); editor += char; }
-    terminal("\r"); await command.handler("status", ctx); editor = "";
+    const requestsBefore = adapterRequests;
+    for (const char of "/maintenance status --sessions 1") { terminal(char); editor += char; }
+    terminal("\r"); hooks.get("input")!({ text: editor }, ctx);
+    const browsing = command.handler("status --sessions 1", ctx); editor = "";
+    assert.equal(overlay, true);
+    // As in /context, a wide inspector shows the selected item's details immediately.
+    assert.match(component.render(160).join("\n"), /source\.jsonl/);
+    await command.handler("watch", ctx); assert.match(notices.at(-1)!, /monitor is already open/);
+    terminal("1"); component.handleInput("1");
+    terminal("3"); component.handleInput("3");
+    terminal("f"); component.handleInput("f");
+    terminal("\r"); component.handleInput("\r");
+    assert.match(component.render(100).join("\n"), /source\.jsonl/);
+    terminal("q"); component.handleInput("q"); await browsing;
+    assert.equal((await status()).control.cancel_seq, before.control.cancel_seq);
+    assert.equal(adapterRequests, requestsBefore);
+    assert.deepEqual((await status()).sessions, before.sessions);
     assert.equal(activeSignal!.aborted, false);
     // Terminal listeners run before history replaces the editor text. Browse past
     // an ordinary prompt to watch without submitting that intermediate draft.

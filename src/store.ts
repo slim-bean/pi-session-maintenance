@@ -8,14 +8,32 @@ import { normalizeRecord, type Issue } from "./issues.ts";
 import { processIdentity, type ProcessProbe } from "./process-identity.ts";
 
 export interface Receipt { key: string; hash: string; at: number; detail?: unknown }
+type Active = { stage: string; owner: string; pid: number; started: number; progress: string };
+export interface WorkspaceHealthState {
+  cwd: string; bundle: string; healthKey: string;
+  receipt?: { key: string; at: number; detail?: unknown };
+  issue?: Issue; pushIssue?: Issue; pushPending?: boolean; active?: Active;
+}
 export interface RecordState {
   path: string; cwd: string; id: string; name?: string; entryCount?: number; hash: string; seen: number;
   review?: Receipt; summary?: Receipt; compact?: Receipt;
+  reviewCheck?: { hash: string; key: string }; reviewPending?: boolean;
+  summaryCheck?: { hash: string; key: string; complete: boolean };
   reviewModel?: string; summaryModel?: string;
   pushPending?: boolean;
-  active?: { stage: string; owner: string; pid: number; started: number; progress: string };
+  active?: Active;
   errors?: Partial<Record<"upgrade" | "review" | "summary" | "push" | "compact", Issue>>;
   retryAt: number; failures: number; error?: string;
+}
+/** Recognize only the exact legacy full-review key wrapper. Do not rewrite its receipt. */
+export function reviewReceiptMatches(record: RecordState, hash: string, key: string): boolean {
+  const receipt = record.review;
+  if (!receipt || receipt.hash !== hash || record.reviewPending && record.reviewCheck?.hash === hash) return false;
+  if (receipt.key === key) return true;
+  const prefix = `${key}:health-`;
+  const suffix = receipt.key.slice(prefix.length);
+  return !record.errors?.review && receipt.key.startsWith(prefix) && suffix.length === 75 &&
+    /^\d{4}-\d{2}-\d{2}-[0-9a-f]{64}$/.test(suffix);
 }
 export interface ProcessOwner { pid: number; host: string; incarnation?: string | null; heartbeat?: number | null }
 export interface Lease extends ProcessOwner { key: string; token: string; heartbeat: number }
@@ -34,6 +52,7 @@ export class Store {
     this.db = new DatabaseSync(file); chmodSync(file, 0o600);
     this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS sessions(path TEXT PRIMARY KEY, cwd TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_health(cwd TEXT NOT NULL, bundle TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(cwd,bundle));
       CREATE TABLE IF NOT EXISTS leases(key TEXT PRIMARY KEY, token TEXT NOT NULL, pid INTEGER NOT NULL, host TEXT NOT NULL, heartbeat INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS controls(cwd TEXT PRIMARY KEY, paused_until INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS spend(day TEXT PRIMARY KEY, cost REAL NOT NULL);
@@ -79,6 +98,29 @@ export class Store {
   records(cwd: string): RecordState[] {
     return (this.db.prepare("SELECT data FROM sessions WHERE cwd=? ORDER BY path").all(cwd) as { data: string }[]).map((r) => normalizeRecord(JSON.parse(r.data)));
   }
+  getHealth(cwd: string, bundle: string): WorkspaceHealthState | undefined {
+    const row = this.db.prepare("SELECT data FROM workspace_health WHERE cwd=? AND bundle=?").get(cwd, bundle) as { data: string } | undefined;
+    return row && JSON.parse(row.data);
+  }
+  putHealth(health: WorkspaceHealthState) {
+    this.db.prepare("INSERT OR REPLACE INTO workspace_health VALUES(?,?,?)").run(health.cwd, health.bundle, JSON.stringify(health));
+  }
+  workspaceHealth(cwd: string): WorkspaceHealthState[] {
+    return (this.db.prepare("SELECT data FROM workspace_health WHERE cwd=? ORDER BY bundle").all(cwd) as { data: string }[]).map(row => JSON.parse(row.data));
+  }
+  finishHealth(health: WorkspaceHealthState, stage: "health" | "push", evidence: unknown) {
+    const field = stage === "health" ? "issue" : "pushIssue";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (health[field]) {
+        // Under the workspace executor lease, this is the current issue; no source receipt is involved.
+        this.db.prepare("INSERT INTO issue_history(session_path,cwd,stage,resolved_at,evidence,issue) VALUES(?,?,?,?,?,?)")
+          .run(health.bundle, health.cwd, stage, this.now(), JSON.stringify(evidence), JSON.stringify(health[field]));
+        delete health[field];
+      }
+      this.putHealth(health); this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
   /** Archive an obsolete blocker only after fresh status or successful work. Keep all
    * counters, messages and unknown legacy timestamps; never manufacture a receipt. */
   resolveIssue(record: RecordState, stage: "upgrade" | "review" | "summary" | "push" | "compact", evidence: unknown): boolean {
@@ -107,6 +149,10 @@ export class Store {
         // so an unchanged failure parks again immediately.
         for (const issue of Object.values(record.errors ?? {})) if (issue) { issue.retryAt = 0; delete issue.parked; }
         this.put(record);
+      }
+      for (const health of this.workspaceHealth(cwd)) {
+        for (const issue of [health.issue, health.pushIssue]) if (issue) { issue.retryAt = 0; delete issue.parked; }
+        this.putHealth(health);
       }
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }

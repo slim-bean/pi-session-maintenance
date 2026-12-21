@@ -28,7 +28,13 @@ test("factory is inert; trusted session binds commands/host config; shutdown can
     assert.match(notices.at(-1)!, /Inspect:[\s\S]*\/maintenance status --details/);
     assert.doesNotMatch(notices.at(-1)!, /Stages:/);
     assert.equal(command.getArgumentCompletions("status --d")[0].value, "status --details");
+    assert.equal(command.getArgumentCompletions("status --s")[0].value, "status --sessions");
     await command.handler("status --details", ctx); assert.match(notices.at(-1)!, /Stages:/);
+    await command.handler("status --sessions", ctx); assert.match(notices.at(-1)!, /page 1\/1.*0[\s\S]*No sessions observed/);
+    await command.handler("status --sessions 2", ctx); assert.match(notices.at(-1)!, /whole number from 1 to 1/);
+    await command.handler("status --sessions -1", ctx); assert.match(notices.at(-1)!, /Usage:/);
+    await command.handler("status --sessions 1 --details", ctx); assert.match(notices.at(-1)!, /Usage:/);
+    await command.handler("help", ctx); assert.match(notices.at(-1)!, /--sessions \[page\]/);
     await command.handler("settings", ctx); assert.match(notices.at(-1)!, /Enabled: off · Idle delay: 10m/);
     const request: any = { protocol: 1, operation: "configure", settings: { enabled: false, idleSeconds: 30, stateDir: join(dir, "state") } };
     bus.emit("pi-session-maintenance:control:v1", request); assert.ok(request.result);

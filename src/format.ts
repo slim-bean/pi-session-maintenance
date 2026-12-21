@@ -1,13 +1,13 @@
 import { basename } from "node:path";
 import { homedir } from "node:os";
 import { describeConfigSource, type Config } from "./config.ts";
-import type { Coordinator } from "./coordinator.ts";
 import type { Capabilities } from "./protocol.ts";
-import type { RecordState, Receipt } from "./store.ts";
+import type { RecordState } from "./store.ts";
 import { groupedIssues, recoveryCase } from "./issues.ts";
 import { nextSteps } from "./guidance.ts";
+import { coverage, coverageCounts, parked, runningStage, stageEnabled, workCounts, workStages, workState, type CoverageStage, type HumanStatus } from "./session-status.ts";
 
-export type Status = ReturnType<Coordinator["status"]>;
+export type { Status } from "./session-status.ts";
 const clean = (text: string, max = 200) => {
   const value = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
@@ -21,7 +21,7 @@ export function timeSpan(seconds: number): string {
 }
 export const money = (n: number) => `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`;
 const onOff = (value: boolean) => value ? "on" : "off";
-const names: Record<string, string> = { upgrade: "OKF upgrade", review: "Knowledge review", summary: "Search summary", run: "Search summary", push: "Knowledge push", compact: "Compaction" };
+const names: Record<string, string> = { health: "Workspace health", upgrade: "OKF upgrade", review: "Knowledge review", summary: "Search summary", run: "Search summary", push: "Knowledge push", compact: "Compaction" };
 export const stageName = (stage: string) => names[stage] ?? clean(stage);
 export function sessionLabel(record: Pick<RecordState, "name" | "path" | "id">): string {
   if (record.name) return clean(record.name, 100);
@@ -29,35 +29,73 @@ export function sessionLabel(record: Pick<RecordState, "name" | "path" | "id">):
   const id = record.id.length > 12 ? record.id.slice(0, 8) : record.id;
   return date ? `${date[1]} ${date[2]}:${date[3]} · ${clean(id, 30)}` : clean(basename(record.path), 100);
 }
-function coverage(receipt: Receipt | undefined, record: RecordState, enabled: boolean, available: boolean, now: number): string {
-  if (!enabled) return "off";
-  if (!available) return "package not loaded";
-  if (record.entryCount === 0) return "no conversation yet";
-  if (!receipt) return "pending";
-  if (receipt.hash !== record.hash) return "new conversation since last pass";
-  return `covered ${timeSpan(Math.max(0, now - receipt.at) / 1000)} ago`;
+const stageStatus = (enabled: boolean, available: unknown) => !enabled ? "off" : !available ? "package not loaded" : "on";
+const sessionDate = (path: string) => /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:[-.]\d{3})?Z)(?:_|\.jsonl$)/.exec(basename(path))?.[1]?.replace(/T(\d{2})-(\d{2})-(\d{2})(?:[-.](\d{3}))?Z/, (_, h, m, s, ms) => `T${h}:${m}:${s}.${ms ?? "000"}Z`);
+const date = (at: number) => Number.isFinite(new Date(at).getTime()) ? new Date(at).toISOString() : "unknown";
+function coverageText(record: RecordState, stage: CoverageStage, config: Config, caps: Capabilities, now: number): string {
+  const isReview = stage === "review";
+  const { state, reason } = coverage(record, stage);
+  const label = { current: "current at last check", stale: "stale", "needs-work": isReview ? "needs re-review" : "needs a new summary", never: "never completed", unknown: "freshness unknown", empty: "no conversation yet" }[state];
+  const receipt = record[stage];
+  const setting = isReview ? config.reviewModel : config.summaryModel;
+  const pinned = isReview ? record.reviewModel : record.summaryModel;
+  const model = setting ? `${clean(setting)} (configured)` : pinned ? `${clean(pinned)} (session pin)` : "automatic (not pinned)";
+  const availability = stageStatus(isReview ? config.knowledge : config.summaries, isReview ? caps.memory : caps.summary);
+  return `${label}${reason ? ` (${reason})` : ""}${receipt ? `; last success ${timeSpan(Math.max(0, now - receipt.at) / 1000)} ago` : ""} · model: ${model}${availability !== "on" ? ` · ${availability}` : ""}`;
 }
-function relevantErrors(record: RecordState, status: Status, caps: Capabilities) {
-  return Object.entries(record.errors ?? {}).filter(([stage]) =>
-    stage === "upgrade" ? status.config.upgrades && caps.memory :
-    stage === "review" ? status.config.knowledge && caps.memory :
-    stage === "summary" ? status.config.summaries && caps.summary :
-    stage === "push" ? status.config.push && caps.memory :
-    status.config.compaction.enabled && record.path === status.currentSession);
+export function sessionLines(r: RecordState, status: HumanStatus, caps: Capabilities, now: number, showPath = false): string[] {
+  const name = r.path === status.currentSession ? status.currentSessionName ?? r.name : r.name;
+  const lines = [`• ${sessionLabel({ ...r, name })}${r.path === status.currentSession ? " (foreground session)" : ""}`];
+  if (showPath) lines.push(`  Session date (filename): ${sessionDate(r.path) ?? "unknown"} · last observed: ${date(r.seen)}`,
+    `  Path: ${JSON.stringify(r.path).replace(/[\u007f-\u009f]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).slice(0, 1024)}`);
+  lines.push(`  Knowledge: ${coverageText(r, "review", status.config, caps, now)}`, `  Summary: ${coverageText(r, "summary", status.config, caps, now)}`);
+  const active = runningStage(r, status);
+  if (active) lines.push(`  Running: ${stageName(active)}${r.active ? ` · PID ${r.active.pid}: ${clean(r.active.progress, 160)}` : ""}`);
+  if (r.path === status.currentSession && status.config.compaction.enabled && r.compact) lines.push(`  Last compaction: ${timeSpan(Math.max(0, now - r.compact.at) / 1000)} ago`);
+  if (r.pushPending) lines.push(`  Push pending (recorded)${stageEnabled("push", r, status, caps) ? "" : " · push off or package not loaded"}`);
+  if (r.error) lines.push(`  Source: ${clean(r.error, 240)}`);
+  for (const stage of workStages) {
+    const issue = r.errors?.[stage];
+    if (!issue) continue;
+    const state = workState(r, stage, status, caps) ?? "recorded issue (stage off or package not loaded)";
+    const retry = state === "running" ? "previous check" : state === "parked" ? "automatic retry stopped" : issue.retryAt > now ? `retry in ${timeSpan((issue.retryAt - now) / 1000)}` : "no recorded backoff";
+    const checked = issue.lastAttemptAt === undefined ? "last check time not recorded" : `last checked ${timeSpan(Math.max(0, now - issue.lastAttemptAt) / 1000)} ago`;
+    lines.push(`  ${stageName(stage)} ${state === "failed" ? "error" : state}, ${retry}: ${clean(issue.message ?? issue.error, 240)} · ${checked}`);
+  }
+  return lines;
 }
-export function formatStatus(status: Status & { sessionRotation?: { pending: boolean; progress?: string } }, caps: Capabilities, now = Date.now(), view: "summary" | "details" = "details"): string {
+const coverageLegend = "Saved ledger only. Current means source and expected key matched at the last recorded check, not a live check. Models show current selection, not necessarily the model of a past receipt.";
+export const sessionPageSize = 8;
+// Stable across scheduler polls: `seen` and active state change, paths don't.
+export const sessionsByDate = (rows: RecordState[]) => [...rows].sort((a, b) => (sessionDate(b.path) ?? "").localeCompare(sessionDate(a.path) ?? "") || a.path.localeCompare(b.path));
+export function formatSessions(status: HumanStatus, caps: Capabilities, page = 1, now = Date.now()): string {
+  const pageSize = sessionPageSize;
+  const records = sessionsByDate(status.sessions);
+  const pages = Math.max(1, Math.ceil(records.length / pageSize));
+  if (!Number.isSafeInteger(page) || page < 1 || page > pages) throw new Error(`Session page must be a whole number from 1 to ${pages}. Use /maintenance status --sessions [page].`);
+  const start = (page - 1) * pageSize;
+  const rows = records.slice(start, start + pageSize);
+  return [`Observed workspace sessions · page ${page}/${pages} · ${rows.length ? `${start + 1}–${start + rows.length} of ` : ""}${records.length}`,
+    coverageLegend, ...(rows.length ? rows.flatMap(r => ["", ...sessionLines(r, status, caps, now, true)]) : ["No sessions observed by maintenance yet."]),
+    ...(page > 1 ? [`Previous: /maintenance status --sessions ${page - 1}`] : []),
+    ...(page < pages ? [`Next: /maintenance status --sessions ${page + 1}`] : []),
+  ].join("\n");
+}
+export function formatStatus(status: HumanStatus, caps: Capabilities, now = Date.now(), view: "summary" | "details" = "details", sessionsPerPage = sessionPageSize): string {
   const cfg = status.config;
   const suspended = (status.control?.paused_until ?? 0) > now;
   const off = !cfg.enabled || Boolean(status.control?.disabled);
   const mode = off ? "off" : suspended ? "suspended" : "enabled";
-  const records = status.sessions.map((r) => r.path === status.currentSession && status.currentSessionName ? { ...r, name: status.currentSessionName } : r).sort((a, b) => Number(b.path === status.currentSession) - Number(a.path === status.currentSession) || Number(Boolean(b.active)) - Number(Boolean(a.active)) || b.seen - a.seen);
+  const records = status.sessions.map((r) => r.path === status.currentSession && status.currentSessionName ? { ...r, name: status.currentSessionName } : r).sort((a, b) => Number(b.path === status.currentSession) - Number(a.path === status.currentSession) || Number(Boolean(runningStage(b, status))) - Number(Boolean(runningStage(a, status))) || b.seen - a.seen);
   const label = (path: string) => {
     const record = records.find((r) => r.path === path);
     return record ? sessionLabel(record) : clean(basename(path), 100);
   };
-  const active = status.running ?? records.find((r) => r.active)?.active;
+  const healthJobs = status.workspaceHealth ?? [];
+  const peerHealth = healthJobs.find(h => status.liveExecutorToken && h.active?.owner === status.liveExecutorToken);
+  const active = status.running ?? peerHealth?.active ?? records.find(r => runningStage(r, status))?.active;
   let state: string;
-  if (status.running) state = `${stageName(status.running.stage)} in progress — ${label(status.running.path)}`;
+  if (status.running) state = `${stageName(status.running.stage)} in progress — ${status.running.bundle ? clean(prettyPath(status.running.bundle)) : label(status.running.path)}`;
   else if (active) state = `Recorded worker in another window: ${stageName(active.stage)}`;
   else if (off) state = status.control?.disabled ? "Disabled for this workspace (/maintenance on to resume)" : "Disabled in settings";
   else if (suspended) state = `Paused for ${timeSpan((status.control!.paused_until - now) / 1000)} (until ${new Date(status.control!.paused_until).toLocaleTimeString()})`;
@@ -73,12 +111,32 @@ export function formatStatus(status: Status & { sessionRotation?: { pending: boo
     `compaction ${onOff(cfg.compaction.enabled)}`, `push ${!cfg.push ? "off" : caps.memory ? "on" : "not loaded"}`,
   ];
   const owner = status.owner ? status.ownsSession ? `this pi process (PID ${status.owner.pid})` : `PID ${status.owner.pid} on ${clean(status.owner.host)}` : "not claimed yet";
-  const needsCoverage = (r: RecordState) => r.entryCount !== 0 && (
-    (cfg.knowledge && caps.memory && r.review?.hash !== r.hash) ||
-    (cfg.summaries && caps.summary && r.summary?.hash !== r.hash) ||
-    (cfg.push && r.pushPending));
-  const pending = records.filter(needsCoverage).length;
-  const groups = groupedIssues(records, (stage, r) => relevantErrors(r, status, caps).some(([s]) => s === stage));
+  const work = workCounts(records, status, caps);
+  const countLine = (stage: CoverageStage) => {
+    const counts = coverageCounts(records, stage);
+    const availability = stage === "review" ? stageStatus(cfg.knowledge, caps.memory) : stageStatus(cfg.summaries, caps.summary);
+    const pending = counts.stale + counts["needs-work"];
+    const action = stage === "review" ? "re-review" : pending === 1 ? "a new summary" : "new summaries";
+    return `${stageName(stage)} (${availability}): ${counts.current} current at last check · ${pending} ${pending === 1 ? "needs" : "need"} ${action} · ${counts.never} never completed` +
+      (counts.unknown ? ` · ${counts.unknown} freshness unknown` : "") + (counts.empty ? ` · ${counts.empty} empty` : "");
+  };
+  const counts = [`Recorded coverage (${records.length} observed sessions)`, countLine("review"), countLine("summary")];
+  const workStates = Object.entries(work).filter(([, n]) => n !== 0).map(([state, n]) => `${n} ${state}`);
+  if (workStates.length) counts.push(`Session work: ${workStates.join(" · ")}`);
+  const pushes = records.filter(r => r.pushPending).length;
+  if (pushes) counts.push(`${pushes} recorded pending pushes (${stageStatus(cfg.push, caps.memory)})`);
+  for (const h of healthJobs.slice(0, view === "summary" ? 2 : 8)) {
+    const live = status.running?.bundle === h.bundle ? status.running.stage : peerHealth === h ? h.active?.stage : undefined;
+    const result = live ? `${stageName(live)} running` : h.issue ? `${h.issue.kind ?? "error"}: ${clean(h.issue.message ?? h.issue.error, 160)}` :
+      h.receipt?.key === h.healthKey ? "current at last check" : "due at last check";
+    counts.push(`Workspace health (${clean(prettyPath(h.bundle))}): ${result}${h.pushIssue ? ` · push: ${clean(h.pushIssue.message ?? h.pushIssue.error, 120)}` : h.pushPending ? " · push pending" : ""}`);
+    if (view === "details" && h.receipt) counts.push(`  Last successful bundle check: ${date(h.receipt.at)}`);
+  }
+  const issueRecords = records.map(r => ({ ...r, errors: Object.fromEntries(workStages.flatMap(stage => {
+    const issue = r.errors?.[stage];
+    return issue ? [[stage, parked(r, stage, cfg) ? issue : { ...issue, parked: undefined }]] : [];
+  })) }));
+  const groups = groupedIssues(issueRecords, (stage, r) => stageEnabled(stage, r, status, caps));
   if (view === "summary") {
     const ago = (at: number) => `${timeSpan(Math.max(0, now - at) / 1000)} ago`;
     const lines = [`Session maintenance · ${mode}`, `Now: ${state}`];
@@ -92,14 +150,18 @@ export function formatStatus(status: Status & { sessionRotation?: { pending: boo
       }
     }
     const latestReview = records.reduce((at, r) => Math.max(at, r.review?.at ?? 0), 0);
-    lines.push(`Backlog: ${pending} of ${records.length} sessions need review, summary or push.${latestReview ? ` Last completed review: ${ago(latestReview)}.` : ""}`);
+    lines.push(...counts);
+    if (latestReview) lines.push(`Last completed review: ${ago(latestReview)}.`);
     const attention = groups.filter(g => g.kind !== "deferred").sort((a, b) => Number(Boolean(b.parked)) - Number(Boolean(a.parked)));
+    const pages = attention.length ? sessionsByDate(records) : [];
     for (const g of attention.slice(0, 2)) {
       const stopped = g.parked && g.attempts > cfg.maxRetries;
       lines.push(`Attention: ${stopped ? "Automatic retries stopped" : g.kind === "blocked" ? "Blocked" : "Last attempt failed"} (${[...g.stages].map(stageName).join(", ")}). ${clean(g.message.replace(/^Autonomous recovery encountered an execution\/provider failure and will retry automatically:\s*/, ""), 160)}`);
+      const i = pages.findIndex(r => g.paths.has(r.path));
+      if (i >= 0) lines.push(`  ${sessionLabel(pages[i]!)}${g.paths.size > 1 ? ` (+${g.paths.size - 1} other sessions)` : ""} · /maintenance status --sessions ${Math.floor(i / sessionsPerPage) + 1}`);
     }
     if (attention.length > 2) lines.push(`  ${attention.length - 2} more issues in details.`);
-    lines.push("Inspect:", ...(active ? ["  /maintenance watch — follow the running job"] : []), "  /maintenance history — inspect past attempts", "  /maintenance status --details — settings, per-session work and failure reasons");
+    lines.push("Inspect:", ...(active ? ["  /maintenance watch — follow the running job"] : []), "  /maintenance history — inspect past attempts", "  /maintenance status --sessions [page] — browse all observed sessions", "  /maintenance status --details — settings, per-session work and failure reasons");
     return lines.join("\n");
   }
   const advisoryNotes = new Map<string, { at: number; message: string }>();
@@ -121,7 +183,7 @@ export function formatStatus(status: Status & { sessionRotation?: { pending: boo
     `Daily session rotation: ${cfg.sessionRotation.enabled ? `on · YYYY-MM-DD · ${cfg.sessionRotation.timeZone}${status.sessionRotation?.progress ? ` · ${clean(status.sessionRotation.progress)}` : ""}` : "off"}`,
     `Model call / compaction timeout: ${timeSpan(cfg.modelTimeoutSeconds)} · automatic retries: up to ${cfg.maxRetries} per failing job`,
     `Budget: ${money(status.spentToday)} / ${money(cfg.dailyBudget)} today · ${money(cfg.maxCostPerCycle)} per opportunity (approx.)`,
-    `Sessions: ${records.length} observed · ${pending} need saved coverage`,
+    ...counts,
     `Issues: ${groups.filter((g) => g.kind === "error").length} errors · ${groups.filter((g) => g.kind === "blocked").length} blockers · ${groups.filter((g) => g.kind === "deferred").length} waiting`,
   ];
   if (status.configSource) lines.push(`Configuration: ${clean(describeConfigSource(status.configSource), 500)}`);
@@ -179,24 +241,10 @@ export function formatStatus(status: Status & { sessionRotation?: { pending: boo
     for (const note of [...advisoryNotes.values()].slice(0, 4)) lines.push(`• ${clean(note.message, 240)}`);
   }
   if (records.length) {
-    lines.push("", "Recorded coverage");
-    for (const r of records.slice(0, 8)) {
-      lines.push(`• ${sessionLabel(r)}${r.path === status.currentSession ? " (current)" : ""}`);
-      lines.push(`  Knowledge: ${coverage(r.review, r, cfg.knowledge, Boolean(caps.memory), now)} · Summary: ${coverage(r.summary, r, cfg.summaries, Boolean(caps.summary), now)}`);
-      if (r.active) lines.push(`  ${stageName(r.active.stage)} · PID ${r.active.pid}: ${clean(r.active.progress, 160)}`);
-      if (r.path === status.currentSession && cfg.compaction.enabled && r.compact) lines.push(`  Last compaction: ${timeSpan(Math.max(0, now - r.compact.at) / 1000)} ago`);
-      if (r.pushPending && cfg.push) lines.push("  Push pending (review will not be repeated just to retry Git)");
-      if (r.error) lines.push(`  Source: ${clean(r.error, 240)}`);
-      for (const [stage, issue] of relevantErrors(r, status, caps)) {
-        if (!issue) continue;
-        const retry = issue.parked && issue.failures > cfg.maxRetries ? "automatic retry stopped" : issue.retryAt > now ? `retry in ${timeSpan((issue.retryAt - now) / 1000)}` : "retry eligible";
-        const state = issue.kind === "deferred" ? "waiting" : issue.kind === "blocked" ? "blocked" : "error";
-        const checked = issue.lastAttemptAt === undefined ? "last check time not recorded" : `last checked ${timeSpan(Math.max(0, now - issue.lastAttemptAt) / 1000)} ago`;
-        lines.push(`  ${stageName(stage)} ${state}, ${retry}${issue.resource ? " (see shared issue above)" : `: ${clean(issue.message ?? issue.error, 240)}`} · ${checked}`);
-      }
-    }
-    if (records.length > 8) lines.push(`… ${records.length - 8} more observed sessions`);
-    lines.push("Coverage is for saved content; model/policy changes are checked when work runs.");
+    lines.push("", "Recent sessions");
+    for (const r of records.slice(0, 8)) lines.push(...sessionLines(r, status, caps, now));
+    if (records.length > 8) lines.push(`… ${records.length - 8} more observed sessions. See /maintenance status --sessions [page].`);
+    lines.push(coverageLegend);
   }
   lines.push("", "/maintenance settings · suspend 30m · run · retry");
   return lines.join("\n");

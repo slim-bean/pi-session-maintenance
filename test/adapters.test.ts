@@ -62,6 +62,8 @@ for (const memoryOwnership of ["limited", "full"] as const) test(`real package a
     } },
   };
   const memory = registerMemoryMaintenance(pi, { packageVersion: "0.2.0", skillsDir: resolve(import.meta.dirname, "../../pi-okf-agent-memory/skills"), busy: () => false });
+  const memoryCalls: { operation: string; source?: unknown }[] = [];
+  bus.on("okf:maintenance:v1", (r: any) => { if (r.operation !== "status") memoryCalls.push({ operation: r.operation, source: r.source }); });
   const index = new SessionIndex(join(dir, "summary.db"));
   const summary = registerSummaryMaintenance(pi, () => index);
   bus.on("pi-session-maintenance:capabilities:v1", (r: any) => { r.capabilities.summary = { protocol: 1, channel: "pi-session-search:maintenance:v1" }; });
@@ -82,14 +84,18 @@ for (const memoryOwnership of ["limited", "full"] as const) test(`real package a
     assert.equal(execFileSync("git", ["-C", bundle, "status", "--porcelain"], { encoding: "utf8" }), "");
     await coordinator.tick(); assert.equal(calls, expected);
     if (memoryOwnership === "full") {
-      // An independently broken corpus must heal even when source coverage is
-      // already fresh; corpus fingerprints re-admit validation without re-extraction.
+      // Workspace health, not another conversation review, owns independent corpus edits.
+      const previousReview = store.get(path)!.review;
+      memoryCalls.length = 0;
       memoryStore.writeConcept(bundle, { id: "source", body: "See [target](wrong.md) for the rationale." });
       // External corpus changes are rediscovered at the bounded idle inspection interval.
       clock += 61_000; await coordinator.tick(); await coordinator.tick();
-      assert.equal(calls, expected + 2);
+      assert.equal(calls, expected + 1, "workspace health uses one bounded link-repair proposal");
       assert.match((await import("node:fs")).readFileSync(join(bundle, "source.md"), "utf8"), /\[target\]\(target.md\)/);
-      assert.ok(store.get(path)!.review); assert.equal(execFileSync("git", ["-C", bundle, "status", "--porcelain"], { encoding: "utf8" }), "");
+      assert.deepEqual(store.get(path)!.review, previousReview);
+      assert.ok(memoryCalls.some(r => r.operation === "health"));
+      assert.ok(!memoryCalls.some(r => r.operation === "review" || (r.operation === "health" && r.source != null)));
+      assert.equal(execFileSync("git", ["-C", bundle, "status", "--porcelain"], { encoding: "utf8" }), "");
     }
     const fs = await import("node:fs"); assert.equal(fs.readFileSync(path, "utf8"), source);
   } finally {

@@ -3,11 +3,12 @@ import { loadConfigWithSource, parseConfig, duration } from "./config.ts";
 import { Coordinator } from "./coordinator.ts";
 import { Store } from "./store.ts";
 import { discover } from "./protocol.ts";
-import { formatSettings, formatStatus, timeSpan } from "./format.ts";
+import { formatSessions, formatSettings, formatStatus, timeSpan } from "./format.ts";
 import { editSettings, saveSettings, settingsText, settingsFile } from "./settings.ts";
 import { findRun, listRuns, runText } from "./runs.ts";
 import { RunViewer } from "./viewer.ts";
 import { HistoryViewer } from "./history.ts";
+import { StatusViewer } from "./status-viewer.ts";
 import { safeText } from "./text.ts";
 import { passiveCommand, passiveTerminalInput } from "./passive-input.ts";
 import { DailyRotation } from "./rotation.ts";
@@ -63,11 +64,15 @@ export default function maintenance(pi: ExtensionAPI) {
     if (!coordinator) throw new Error(error ?? "Session maintenance is not initialized");
     return coordinator;
   };
-  const inspectRun = async (commandCtx: ExtensionContext, history = false, id?: string) => {
-    const c = requireCoordinator();
+  const withMonitor = async (commandCtx: ExtensionContext, show: () => Promise<void>) => {
     if (monitorOpen) { commandCtx.ui.notify("Maintenance monitor is already open.", "info"); return; }
     monitorOpen = true;
-    try {
+    try { await show(); }
+    finally { closeMonitor = undefined; monitorOpen = false; }
+  };
+  const inspectRun = async (commandCtx: ExtensionContext, history = false, id?: string) => {
+    const c = requireCoordinator();
+    await withMonitor(commandCtx, async () => {
       if (coordinator !== c) return;
       if (id && !findRun(c.config.stateDir, commandCtx.cwd, id)) throw new Error("Unknown run ID in this workspace; use /maintenance history.");
       if (commandCtx.mode !== "tui") {
@@ -86,14 +91,14 @@ export default function maintenance(pi: ExtensionAPI) {
         closeMonitor = () => { viewer.dispose(); done(); };
         return viewer;
       });
-    } finally { closeMonitor = undefined; monitorOpen = false; }
+    });
   };
   pi.registerShortcut("ctrl+alt+m", { description: "Watch maintenance without interrupting it", handler: async commandCtx => {
     const runtimeAtEntry = coordinator;
     try { await inspectRun(commandCtx); } catch (error) { if (coordinator === runtimeAtEntry) commandCtx.ui.notify(safeText((error as Error).message), "error"); }
   } });
   const descriptions: Record<string, string> = {
-    status: "Show current work and backlog; use /maintenance status --details for diagnostics", settings: "Edit workspace settings interactively",
+    status: "Show recorded coverage and work; --details for diagnostics, --sessions [page] for all observed sessions", settings: "Edit workspace settings interactively",
     watch: "Passively follow background output (Ctrl+Alt+M)", history: "Browse runs and results in a two-pane TUI; Enter views the session",
     run: "Start now or report the blocker; clear retry backoff", cancel: "Stop local work and suspend the workspace",
     suspend: "Pause for a duration, e.g. 30m", resume: "Clear workspace suspension and begin a fresh idle interval",
@@ -109,7 +114,12 @@ export default function maintenance(pi: ExtensionAPI) {
     description: "Manage session maintenance and rotation (see /maintenance help)",
     getArgumentCompletions(prefix) {
       const parts = prefix.trimStart().split(/\s+/);
-      if (parts.length === 2 && parts[0] === "status" && "--details".startsWith(parts[1])) return [{ value: "status --details", label: "--details", description: "Show full maintenance diagnostics" }];
+      if (parts.length === 2 && parts[0] === "status") {
+        const flags = [{ label: "--details", description: "Show full maintenance diagnostics" },
+          { label: "--sessions", description: "Browse observed sessions (optional page number)" }];
+        const matches = flags.filter(flag => flag.label.startsWith(parts[1])).map(flag => ({ ...flag, value: `status ${flag.label}` }));
+        return matches.length ? matches : null;
+      }
       if (parts.length === 2 && parts[0] === "settings" && "show".startsWith(parts[1])) {
         return [{ value: "settings show", label: "show", description: "Inspect settings without editing" }];
       }
@@ -134,8 +144,30 @@ export default function maintenance(pi: ExtensionAPI) {
         }
         if (action === "rotation-restore") { await rotation.restore(commandCtx); return; } // internal command, not a model request
         if (action === "status") {
-          if (rest.length && (rest.length !== 1 || rest[0] !== "--details")) { commandCtx.ui.notify("Usage: /maintenance status [--details]", "warning"); return; }
-          commandCtx.ui.notify(formatStatus(status(c), discover(pi.events), Date.now(), rest.length ? "details" : "summary"), "info");
+          const [flag, pageArg] = rest;
+          const sessions = flag === "--sessions" && rest.length <= 2 && (pageArg === undefined || /^[1-9][0-9]*$/.test(pageArg));
+          if (rest.length && !sessions && !(flag === "--details" && rest.length === 1)) {
+            commandCtx.ui.notify("Usage: /maintenance status [--details | --sessions [page]]", "warning"); return;
+          }
+          const snapshot = () => {
+            const executor = c.store.lease(`executor:${commandCtx.cwd}`);
+            const liveExecutorToken = executor && c.store.isLive(executor) ? executor.token : undefined;
+            return { ...status(c), liveExecutorToken };
+          };
+          const caps = discover(pi.events), view = sessions ? "sessions" : flag === "--details" ? "details" : "summary";
+          const page = pageArg === undefined ? 1 : Number(pageArg);
+          if (commandCtx.mode !== "tui") {
+            commandCtx.ui.notify(view === "sessions" ? formatSessions(snapshot(), caps, page) : formatStatus(snapshot(), caps, Date.now(), view), "info");
+            return;
+          }
+          await withMonitor(commandCtx, async () => {
+            if (!Number.isSafeInteger(page)) throw new Error("Session page must be a safe positive integer.");
+            await commandCtx.ui.custom<void>((tui, theme, _keys, done) => {
+              const viewer = new StatusViewer(tui, theme, () => done(), snapshot, caps, view, page);
+              closeMonitor = () => done();
+              return viewer;
+            }, { overlay: true, overlayOptions: { width: "96%", maxHeight: "96%", margin: 1, anchor: "center" } });
+          });
         }
         else if (action === "watch" || action === "history") await inspectRun(commandCtx, action === "history", rest[0]);
         else if (action === "settings") {
