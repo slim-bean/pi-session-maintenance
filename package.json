@@ -1,6 +1,6 @@
 {
   "name": "pi-session-maintenance",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "private": true,
   "type": "module",
   "description": "Capability-driven idle session maintenance: memory, search summaries and optional compaction.",
@@ -26,7 +26,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
